@@ -1,27 +1,31 @@
 # CLAUDE.md
 
-> ## ⚠️ MID-MIGRATION (started 2026-08-25) — read this first
+> ## Migration status — paradigm done; schedule not installed
 >
-> **monday is being migrated to the fleet dev/release paradigm.** The spec is
-> `/opt/apps/data_acquisition/docs/migration_CLAUDE.md` (Part 1 = conventions,
-> Part 3 = migration checklist); the local reference implementation is
-> **data_acquisition** (dev clone `~/apps/data_acquisition`). Until this banner
-> is removed, sections below may describe either the pre-migration state or the
-> target — each is labelled. When this file disagrees with the paradigm docs,
-> **the paradigm docs win**.
+> monday runs on the **fleet dev/release paradigm**. The spec is
+> `~/apps/data_acquisition/docs/migration_CLAUDE.md` (Part 1 = conventions,
+> Part 3 = migration checklist); the reference implementation is
+> **data_acquisition**. Part 1 is copied into each app and drifts: when this
+> file disagrees with the paradigm docs, **the paradigm docs win**.
 >
-> Migration state right now:
-> - `/opt/apps/monday` (this tree) is **frozen** — docs-only commits, no code.
->   It will be wiped and replaced by `build-release.sh` output at cutover.
-> - The editable tree will be the dev clone at `~/apps/monday`.
+> - **Dev clone** `~/apps/monday` (branch `DEV_docker`) is the only editable
+>   tree. Image `monday:<username>`.
+> - **Release copy** `/opt/apps/monday` is `build-release.sh` output: not a git
+>   repo, never edit it or `git pull` in it. Image `monday:svc`. First release
+>   on dev-acq-vm-1: `8844afb`, 2026-12-04. What is live:
+>   `grep -E '^RELEASE_(SHA|AT)=' /opt/apps/monday/.env`.
+> - **Branches:** `STAGING_docker` is fast-forwarded to `DEV_docker` by the
+>   server orchestrator after a verified release. `PROD` is the pre-migration
+>   production branch; it holds nothing `DEV_docker` lacks (audit 2026-12-22:
+>   its `2ede79b`/`ca0c08c` are `96fe743`/`386b4df` here).
 > - **The schedule was stopped on the old host only** (by Matt, 2026-08-19).
 >   Production kept running monday from the `PROD` branch: its runs in
 >   `stats.job_runs` (and `monday.rtt_feed_changes`) continue to 2026-12-03,
 >   carried into the dev DB by that day's production seed. On dev-acq-vm-1
 >   monday is **unscheduled by decision** (pg_manage_v2 host profile, 5.3.6,
 >   dormant); a cron line is Matt's call.
-> - `docs/run.sh` describes the pre-migration run flow (npm ci into a shared
->   cache mount). It is superseded by this file as migration commits land.
+> - **Cutover** below means the first scheduled run from the release copy,
+>   verified against the *Schedule* baseline. It has not happened yet.
 
 **monday** is a Node.js job runner that syncs Avante's Monday.com boards with
 the staging database and Acumatica: it pulls equipment data from Acumatica's
@@ -33,13 +37,12 @@ named job and exits.
 ## Running a job
 
 ```bash
-# Current (pre-migration) form — every run executes as svc:
+# dev (from ~/apps/monday), runs as you:
+RUN_USER=<you> docker compose run --rm app node index.js <job_name>
+# release (from /opt/apps/monday), runs as svc (the entrypoint's default):
 docker compose run --rm app node index.js <job_name>
-node index.js list          # print the job registry
-
-# Target (post-migration) form:
-#   dev:     RUN_USER=<you> docker compose run --rm app node index.js <job_name>   (from ~/apps/monday)
-#   release: docker compose run --rm app node index.js <job_name>                  (from /opt/apps/monday, defaults to svc)
+# print the job registry (the host has no node; run it in the container):
+docker compose run --rm app node index.js list
 ```
 
 Job registry lives in [index.js](index.js). Jobs and what they touch:
@@ -65,7 +68,7 @@ monday does not use the fleet's vendored file logger — `utils/logger/` is
 **`stats.job_runs`** (shared table; data_acquisition writes it too), inserted
 by `index.js` in a `finally` block: `app_name, job_name, run_datetime,
 run_time_ms, status ('success'|'error'), error_message`. Console output is the
-only other trace (captured by cron `.out` files post-migration).
+only other trace (captured by the cron `.out` files once scheduled).
 
 A **killed run** (SIGTERM/SIGINT — docker stop, cron kill, Ctrl-C) also leaves
 a row: `status='error'`, `error_message='<signal> received — run killed before
@@ -98,7 +101,7 @@ stamp existed — re-release) or a malformed one (edited by hand).
 
 ## Docker setup
 
-Current state (pre-migration; target in parentheses):
+As built (the same in the dev clone and the release copy):
 
 - **Dockerfile** — `node:lts` + gosu; users `svc`/`jonathan-pope`/`matt-teixeira`
   from no-default ARGs `DOCKER_GID`, `UID_0/1/2` (a strength — keep);
@@ -111,8 +114,10 @@ Current state (pre-migration; target in parentheses):
   left alone.
 - **docker-compose.yaml** — image `monday:${USER_ID}` (`monday:<username>` dev,
   `monday:svc` release); single `./:/workspace` mount with **in-tree**
-  node_modules (the shared `/opt/resources/node_mod_cache/monday` mount and the
-  dead `/opt/run-logs/monday` mount are retired); `RUN_USER: ${RUN_USER:-}` so
+  node_modules (the shared `/opt/resources/node_mod_cache/monday` mount is
+  retired); run logs mount `${LOG_DIR}` onto `utils/logger/logs` (fleet
+  standard: dev `./utils/logger/logs`, release `/opt/run-logs/monday`; only the
+  dead `utils/` code writes there); `RUN_USER: ${RUN_USER:-}` so
   the entrypoint alone decides identity (svc unless a dev run passes it).
 - **build.sh** — one in-tree `npm install` (throwaway node:lts container, as
   the calling user) + `docker compose build app`. Reads `USER_ID` by grep, not
@@ -137,8 +142,9 @@ Current state (pre-migration; target in parentheses):
 
 `.env` is gitignored; `.env.example` is the tracked record. DB access uses the
 **`PGHOST` family** (`PGHOST=pg_db`, `PGDATABASE` = the host's DB name — `dev` on
-dev-acq-vm-1, per the setup doc identity table — `PGUSER`, `PGPASSWORD`) via [utils/db/pg-pool.js](utils/db/pg-pool.js); compose forces
-`PG_SSLMODE=require`.
+dev-acq-vm-1, per the setup doc identity table — `PGUSER`, `PGPASSWORD`) via [utils/db/pg-pool.js](utils/db/pg-pool.js); compose sets
+`PG_SSLMODE=verify-full` with `PG_SSL_PATH=/opt/resources/ssl/pg_ssl.crt`
+(the pool fails closed without the certificate).
 
 **Known warts — kept deliberately (decision 2026-08-25), handle with care:**
 
