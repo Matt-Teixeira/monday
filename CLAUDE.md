@@ -14,8 +14,12 @@
 > - `/opt/apps/monday` (this tree) is **frozen** — docs-only commits, no code.
 >   It will be wiped and replaced by `build-release.sh` output at cutover.
 > - The editable tree will be the dev clone at `~/apps/monday`.
-> - **The schedule is deliberately stopped** (by Matt, 2026-08-19). Nothing is
->   running from this tree. It restarts at cutover from the svc crontab.
+> - **The schedule was stopped on the old host only** (by Matt, 2026-08-19).
+>   Production kept running monday from the `PROD` branch: its runs in
+>   `stats.job_runs` (and `monday.rtt_feed_changes`) continue to 2026-12-03,
+>   carried into the dev DB by that day's production seed. On dev-acq-vm-1
+>   monday is **unscheduled by decision** (pg_manage_v2 host profile, 5.3.6,
+>   dormant); a cron line is Matt's call.
 > - `docs/run.sh` describes the pre-migration run flow (npm ci into a shared
 >   cache mount). It is superseded by this file as migration commits land.
 
@@ -47,6 +51,8 @@ Job registry lives in [index.js](index.js). Jobs and what they touch:
 | `new_avconn_tickets` | posts Teams webhook cards — **dead process since 2026-04-21, do not schedule** |
 | `export_csv` | read-only: Monday.com board reads + Acumatica login/read → CSVs in `files/` |
 | `mapping_report` | local only: code reflection → md report in repo root |
+| `rtt_feed_change_report [since]` | read-only: DB read of `monday.rtt_feed_changes` → CSV in repo root |
+| `rtt_hhm_drift` | read-only: Monday.com board reads (RTT-FEED vs HHM workflow) → CSV in repo root |
 | `inspect*`, `board_info*`, `group_coverage` | interactive/diagnostic; some write `data_outputs/` |
 
 **Any job named in the schedule mutates Monday.com boards. For smoke tests use
@@ -130,8 +136,8 @@ Current state (pre-migration; target in parentheses):
 ## Environment
 
 `.env` is gitignored; `.env.example` is the tracked record. DB access uses the
-**`PGHOST` family** (`PGHOST=pg_db`, `PGDATABASE=staging`, `PGUSER`,
-`PGPASSWORD`) via [utils/db/pg-pool.js](utils/db/pg-pool.js); compose forces
+**`PGHOST` family** (`PGHOST=pg_db`, `PGDATABASE` = the host's DB name — `dev` on
+dev-acq-vm-1, per the setup doc identity table — `PGUSER`, `PGPASSWORD`) via [utils/db/pg-pool.js](utils/db/pg-pool.js); compose forces
 `PG_SSLMODE=require`.
 
 **Known warts — kept deliberately (decision 2026-08-25), handle with care:**
@@ -162,7 +168,8 @@ The schedule is **host configuration, not app code** — it lives in the shared
 svc crontab (`sudo crontab -u svc -e`, section `1. DAILY OR MORE FREQUENT`),
 never installed from a file (that replaces the whole crontab and wipes other
 apps). The block below is the record of monday's entries; cadences are the
-historical ones (deliberately stopped 2026-08-19, restored at cutover). Host
+historical ones (stopped on the old host 2026-08-19; production ran them until
+at least 2026-12-03; unscheduled on dev-acq-vm-1 by decision). Host
 cron runs UTC. Sub-minute `sleep`s stagger the three families that share the
 :20/:50 minutes; `flock -n` skips a tick rather than queueing; single-`>`
 `.out` files catch failures that happen before node starts (nothing else
